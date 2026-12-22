@@ -47,7 +47,7 @@ function renderDashboard() {
   const alertRows = [...alerts].sort((a, b) => severityRank(b.severity) - severityRank(a.severity)).slice(0, 3).map(alert => `<div class="alert-row"><div class="alert-info"><strong>${alert.type}</strong><span>${alert.soldier} &middot; ${alert.time} &middot; ${alert.location}</span><small>${alert.soldierNotification === 'Sent' ? 'Soldier + Command Centre' : 'Command Centre'}</small></div>${badge(alert.severity)}</div>`).join('');
   const rows = soldiers.slice(0, 4).map(soldier => `<tr><td class="id-cell">${soldier.id}</td><td>${soldier.location}</td><td>${soldier.temperature}</td><td>${soldier.heart}</td><td>${soldier.spo2}</td><td>${badge(soldier.gas)}</td><td>${soldier.battery}</td><td>${badge(soldier.risk)}</td><td>${badge(soldier.status)}</td></tr>`).join('');
   const criticalCount = alerts.filter(alert => alert.severity === 'Critical').length;
-  app.innerHTML = `${pageHead('Command center / overview', 'TACTICAL IoMT', 'Soldier Monitoring System', '<strong><span></span>System status: ONLINE</strong>Last updated <span id="pageTime"></span>')}
+  app.innerHTML = `${pageHead('Command center / overview', 'TACTICAL IoMT', 'Soldier Monitoring System', '<strong id="dashboardLiveStatus">Awaiting connection</strong>Last updated <span id="pageTime"></span>')}
     <div class="stats-grid alert-summary-grid"><button class="card stat-card severity-card normal-card" data-alert-filter="Normal"><span class="stat-label">Normal</span><strong class="stat-value">08</strong><small class="stat-foot">routine conditions</small></button><button class="card stat-card severity-card warning-card" data-alert-filter="Warning"><span class="stat-label">Warning</span><strong class="stat-value">03</strong><small class="stat-foot">soldier can respond</small></button><button class="card stat-card severity-card high-card" data-alert-filter="High"><span class="stat-label">High</span><strong class="stat-value">02</strong><small class="stat-foot">requires attention</small></button><button class="card stat-card severity-card critical-card" data-alert-filter="Critical"><span class="stat-label">Critical Alerts</span><strong class="stat-value">${String(criticalCount).padStart(2, '0')}</strong><small class="stat-foot">immediate intervention</small></button><div class="card stat-card"><span class="stat-label">Online Nodes</span><strong class="stat-value">18 / 20</strong><small class="stat-foot">sensor nodes online</small></div><div class="card stat-card"><span class="stat-label">Average Battery</span><strong class="stat-value">82%</strong><small class="stat-foot">wearable nodes</small></div></div>
     <div class="section-heading"><h2>Live Soldier Status</h2><p>Simulated telemetry &middot; refresh interval 10 sec</p></div>
     <div class="card table-card"><div class="table-scroll"><table class="data-table"><thead><tr><th>Soldier ID</th><th>Location</th><th>Temperature</th><th>Heart Rate</th><th>SpO2</th><th>Gas Level</th><th>Battery</th><th>Risk Level</th><th>Status</th></tr></thead><tbody>${rows}</tbody></table></div></div>
@@ -157,11 +157,995 @@ function openModal(content) { document.getElementById('modalContent').innerHTML 
 function closeModal() { document.getElementById('modalBackdrop').classList.add('hidden'); }
 function setTimeText() { const target = document.getElementById('pageTime'); if (target) target.textContent = document.getElementById('topTime').textContent; }
 function render(view) { currentView = view; chartInstances.forEach(chart => chart.destroy()); chartInstances = []; if (mapInstance) { mapInstance.remove(); mapInstance = null; } ({ dashboard: renderDashboard, soldiers: renderSoldiers, live: renderLive, sensors: renderSensors, alerts: renderAlerts, gas: renderGasDatabase, network: renderNetwork, reports: renderReports, admin: renderAdmin }[view] || renderDashboard)(); document.querySelectorAll('.nav-item').forEach(item => item.classList.toggle('active', item.dataset.view === view)); document.getElementById('breadcrumbCurrent').textContent = pageNames[view]; document.getElementById('sidebar').classList.remove('open'); document.getElementById('mobileScrim').classList.remove('open'); }
-function updateClock() { const date = new Date('2026-09-13T09:45:00'); const elapsed = Math.floor((Date.now() - window.demoStart) / 1000); date.setSeconds(date.getSeconds() + elapsed); const formatted = date.toLocaleString('en-GB', { day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false }); document.getElementById('topTime').textContent = formatted; setTimeText(); }
+function updateClock() {
+    const date = new Date();
 
+    const formatted = date.toLocaleString('en-GB', {
+        day: '2-digit',
+        month: 'short',
+        year: 'numeric',
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit',
+        hour12: false
+    });
+
+    document.getElementById('topTime').textContent = formatted;
+
+    setTimeText();
+}
 document.addEventListener('click', event => { const nav = event.target.closest('[data-view]'); if (nav) render(nav.dataset.view); const viewAction = event.target.closest('[data-view-action]'); if (viewAction) render(viewAction.dataset.viewAction); const alertFilter = event.target.closest('[data-alert-filter]'); if (alertFilter) { render('alerts'); setTimeout(() => document.querySelector(`[data-filter="${alertFilter.dataset.alertFilter}"]`)?.click(), 0); } const soldierButton = event.target.closest('[data-soldier]'); if (soldierButton) showSoldier(soldierButton.dataset.soldier); const alertButton = event.target.closest('[data-alert]'); if (alertButton) showAlert(alertButton.dataset.alert); });
 document.getElementById('menuToggle').addEventListener('click', () => { document.getElementById('sidebar').classList.add('open'); document.getElementById('mobileScrim').classList.add('open'); });
 document.getElementById('sidebarClose').addEventListener('click', () => { document.getElementById('sidebar').classList.remove('open'); document.getElementById('mobileScrim').classList.remove('open'); });
 document.getElementById('mobileScrim').addEventListener('click', () => { document.getElementById('sidebar').classList.remove('open'); document.getElementById('mobileScrim').classList.remove('open'); });
 document.getElementById('modalClose').addEventListener('click', closeModal); document.getElementById('modalBackdrop').addEventListener('click', event => { if (event.target.id === 'modalBackdrop') closeModal(); });
 window.demoStart = Date.now(); render('dashboard'); updateClock(); setInterval(updateClock, 1000);
+// =============================================
+// IoMT LIVE COMMAND OFFICE INTEGRATION
+// =============================================
+
+(() => {
+
+    const broker =
+        'wss://q25933bc.ala.asia-southeast1.emqxsl.com:8084/mqtt';
+
+    const topic = 'iomt/command/status';
+
+    let client;
+    let subscribed = false;
+    let lastSeen = 0;
+
+    const setText = (id, value) => {
+        const el = document.getElementById(id);
+
+        if (el) {
+            el.textContent = value;
+        }
+    };
+
+    function status(text, detail, color) {
+
+        setText('mqttStatusText', text);
+        setText('dashboardLiveStatus', text);
+
+        const dashboardStatus =
+          document.getElementById('dashboardLiveStatus');
+
+        if (dashboardStatus) {
+            dashboardStatus.style.color = color;
+}
+
+        setText('sidebarStatusText', text);
+
+        setText('sidebarStatusDescription', detail);
+
+        for (const id of [
+            'mqttStatusDot',
+            'sidebarStatusDot'
+        ]) {
+
+            const el = document.getElementById(id);
+
+            if (el) {
+                el.style.background = color;
+                el.style.animation = 'none';
+            }
+        }
+    }
+
+    function refresh() {
+
+        if (!client || !client.connected || !subscribed) {
+            return;
+        }
+
+        if (lastSeen && Date.now() - lastSeen < 15000) {
+
+            status(
+                'Command Office Online',
+                'Last heartbeat: ' +
+                new Date(lastSeen).toLocaleTimeString(),
+                '#22c55e'
+            );
+
+        } else {
+
+            status(
+                lastSeen
+                    ? 'Command Office Offline'
+                    : 'Awaiting heartbeat',
+
+                'No recent Command Office data',
+
+                lastSeen
+                    ? '#ef4444'
+                    : '#f59e0b'
+            );
+        }
+    }
+        // Check MQTT library
+
+    if (!window.mqtt) {
+
+        status(
+            'MQTT unavailable',
+            'Check MQTT.js script and internet',
+            '#ef4444'
+        );
+    }
+
+    // Request website MQTT password
+
+    let password = null;
+
+    if (window.mqtt) {
+        try {
+            password = window.prompt('Enter MQTT password for iomt_website');
+        } catch (error) {
+            console.warn('MQTT password prompt is unavailable');
+        }
+    }
+
+    if (!password) {
+
+        status(
+            'MQTT not connected',
+            'Reload to enter demo credentials',
+            '#f59e0b'
+        );
+    }
+
+    if (password) {
+    status(
+        'Connecting to MQTT',
+        'Connecting to EMQX Cloud',
+        '#f59e0b'
+    );
+
+    // Connect to EMQX Cloud
+
+    client = window.mqtt.connect(broker, {
+
+        username: 'iomt_website',
+
+        password: password,
+
+        clientId:
+            'iomt_web_' +
+            Math.random().toString(16).slice(2),
+
+        protocolVersion: 5,
+
+        clean: true,
+
+        reconnectPeriod: 4000,
+
+        connectTimeout: 10000
+    });
+
+    // Connection successful
+
+    client.on('connect', () => {
+
+        console.log('Connected to EMQX Cloud!');
+
+        subscribed = false;
+
+        lastSeen = 0;
+
+        client.subscribe(topic, { qos: 0 }, (err, granted) => {
+
+            if (
+                err ||
+                !granted ||
+                !granted.length ||
+                granted[0].qos >= 128
+            ) {
+
+                status(
+                    'Subscription denied',
+                    'Check EMQX authorization',
+                    '#ef4444'
+                );
+
+                return;
+            }
+
+            subscribed = true;
+
+            console.log('Subscribed to:', topic);
+
+            refresh();
+        });
+    });
+
+    // Receive live ESP32 data
+
+    client.on('message', (receivedTopic, payload, packet) => {
+
+        if (receivedTopic !== topic || packet.retain) {
+            return;
+        }
+
+        try {
+
+            const data = JSON.parse(payload.toString());
+
+            console.log('Live ESP32 Data:', data);
+
+            if (
+                data.device !== 'CommandOffice01' ||
+                data.status !== 'ONLINE' ||
+                data.test !== true
+            ) {
+                return;
+            }
+
+            lastSeen = Date.now();
+
+            refresh();
+
+        } catch (err) {
+
+            console.warn('Invalid heartbeat payload');
+        }
+    });
+
+    // Handle disconnection
+
+    client.on('close', () => {
+
+        subscribed = false;
+
+        lastSeen = 0;
+
+        status(
+            'MQTT disconnected',
+            'Reconnecting to EMQX Cloud',
+            '#ef4444'
+        );
+
+        console.log('MQTT disconnected');
+    });
+
+    // Handle connection errors
+
+    client.on('error', (error) => {
+
+        status(
+            'MQTT connection error',
+            'Check credentials and network',
+            '#ef4444'
+        );
+
+        console.error('MQTT Error:', error.message);
+    });
+    }
+    // =============================================
+// LIVE SOLDIER UNIT TELEMETRY
+// =============================================
+
+// =============================================
+// LIVE HARDWARE MONITORING
+// =============================================
+
+const telemetryTopic = 'iomt/demo/telemetry';
+
+let telemetrySubscribed = false;
+let telemetryDenied = false;
+let lastTelemetryTime = 0;
+let latestTelemetry = null;
+
+const waitingMessage = 'Awaiting sensor data';
+
+// Prototype alert rules
+
+const demoThresholds = {
+
+    heartRate: 120,
+    temperature: 38.5,
+    motion: 2.0
+
+};
+
+// =============================================
+// SENSOR CARDS
+// =============================================
+
+const sensorCards = [
+
+    {
+        name: 'Pulse Sensor',
+        description: 'Estimated Heart Rate',
+        id: 'liveHeartRate'
+    },
+
+    {
+        name: 'DS18B20',
+        description: 'Temperature Monitoring',
+        id: 'liveTemperature'
+    },
+
+    {
+        name: 'MPU6500',
+        description: 'Motion Monitoring',
+        id: 'liveMotion'
+    },
+
+    {
+        name: 'MQ-2',
+        description: 'Gas Monitoring',
+        id: 'liveGas'
+    },
+
+    {
+        name: 'NEO-6M GPS',
+        description: 'Location Monitoring',
+        id: 'liveGPS'
+    }
+
+];
+
+// =============================================
+// CREATE DASHBOARD
+// =============================================
+
+const liveHardwarePanel =
+    document.createElement('section');
+
+liveHardwarePanel.className = 'card panel';
+
+liveHardwarePanel.style.margin = '20px 24px';
+
+liveHardwarePanel.innerHTML = `
+
+    <div class="section-heading">
+
+        <h2>Live Hardware Monitoring</h2>
+
+        <strong id="soldierLiveStatus">
+
+            Connecting...
+
+        </strong>
+
+    </div>
+
+    <p>Device: Sensor Unit 01</p>
+
+    <div class="sensor-grid">
+
+        ${sensorCards.map(sensor => `
+
+            <section class="card sensor-card">
+
+                <div class="sensor-code">
+
+                    ${sensor.name}
+
+                </div>
+
+                <div class="sensor-purpose">
+
+                    ${sensor.description}
+
+                </div>
+
+                <strong class="sensor-reading"
+                    id="${sensor.id}">
+
+                    Awaiting sensor data
+
+                </strong>
+
+                <div class="sensor-state"
+                    id="${sensor.id}Status">
+                </div>
+
+            </section>
+
+        `).join('')}
+
+    </div>
+
+    <div style="margin-top:25px">
+
+        <h3>Sensor Alerts</h3>
+
+        <div id="liveSensorAlert"
+            role="status"
+            style="padding:15px;
+                   margin-top:10px;
+                   border-radius:8px;
+                   background:#f3f6f8;
+                   color:#334155;">
+
+            Awaiting sensor data
+
+        </div>
+
+        <small>
+            Prototype monitoring rules.
+            Sensor accuracy validation is pending.
+        </small>
+
+    </div>
+
+    <div style="margin-top:25px">
+
+        <h3>GPS Location Monitoring</h3>
+
+        <h4>Sapthagiri College of Engineering</h4>
+
+        <p>Bengaluru, Karnataka, India</p>
+
+        <p>
+            <strong>Location Mode:</strong>
+            Configured reference location
+        </p>
+
+        <div id="collegeDemoMap"
+            style="height:300px;
+                   width:100%;
+                   margin-top:12px;
+                   border-radius:10px;">
+        </div>
+
+        <p style="margin-top:12px">
+
+            <strong>Latitude:</strong> 13.067508
+
+            &nbsp;&nbsp;
+
+            <strong>Longitude:</strong> 77.504484
+
+        </p>
+
+        <small>
+            Satellite position acquisition pending.
+        </small>
+
+    </div>
+
+    <div style="margin-top:20px">
+
+        <strong id="lastSensorUpdate">
+
+            Last received: Awaiting sensor data
+
+        </strong>
+
+    </div>
+
+    <p style="margin-top:15px;color:#64748b">
+
+        Other dashboard sections contain
+        simulated reference records.
+
+    </p>
+`;
+
+document.getElementById('app')
+
+    .before(liveHardwarePanel);
+
+// =============================================
+// SENSOR DISPLAY FUNCTION
+// =============================================
+
+function displaySensor(id, value, status, color) {
+
+    setText(id, value);
+
+    setText(id + 'Status', status);
+
+    const element =
+        document.getElementById(id + 'Status');
+
+    if (element) {
+
+        element.style.color = color;
+
+        element.style.fontWeight = '600';
+    }
+}
+
+function isValidReading(value) {
+
+    return typeof value === 'number' &&
+           Number.isFinite(value);
+}
+
+function displayWaiting(id) {
+
+    displaySensor(
+
+        id,
+
+        waitingMessage,
+
+        '',
+
+        '#d97706'
+    );
+}
+
+// =============================================
+// GPS LOCATION
+// =============================================
+
+displaySensor(
+    'liveGPS',
+    '',
+    'Configured reference location',
+    '#2563eb'
+);
+
+document.getElementById('liveGPS').innerHTML = `
+    <span style="font-size:18px">
+        Latitude: 13.067508
+        <br>
+        Longitude: 77.504484
+    </span>
+`;
+// =============================================
+// LOCATION MAP
+// =============================================
+
+if (window.L) {
+
+    try {
+
+        const latitude = 13.067508;
+
+        const longitude = 77.504484;
+
+        const collegeMap = L.map('collegeDemoMap')
+
+            .setView([latitude, longitude], 17);
+
+        L.tileLayer(
+
+            'https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png',
+
+            {
+                attribution:
+                    '&copy; OpenStreetMap contributors'
+            }
+
+        ).addTo(collegeMap);
+
+        L.marker([latitude, longitude])
+
+            .addTo(collegeMap)
+
+            .bindPopup(
+
+                '<strong>Sapthagiri College of Engineering</strong>' +
+
+                '<br>Configured reference location'
+
+            );
+
+        setTimeout(() => {
+
+            collegeMap.invalidateSize();
+
+        }, 500);
+
+    } catch (error) {
+
+        console.warn('Map initialization failed', error);
+
+        setText('collegeDemoMap', 'Map loading pending');
+    }
+}
+
+// =============================================
+// THRESHOLD ALERT SYSTEM
+// =============================================
+
+function checkLiveAlerts(data) {
+
+    const sensorAlerts = [];
+
+    const hasReading = [
+
+        data.heartRate,
+
+        data.temperature,
+
+        data.motion
+
+    ].some(isValidReading);
+
+    const alertBox =
+        document.getElementById('liveSensorAlert');
+
+    if (!hasReading) {
+
+        alertBox.textContent = waitingMessage;
+
+        alertBox.style.background = '#f3f6f8';
+
+        alertBox.style.color = '#334155';
+
+        return;
+    }
+
+    if (
+
+        isValidReading(data.heartRate) &&
+
+        data.heartRate >= demoThresholds.heartRate
+
+    ) {
+
+        sensorAlerts.push(
+
+            'Heart Rate Threshold Triggered'
+        );
+    }
+
+    if (
+
+        isValidReading(data.temperature) &&
+
+        data.temperature >= demoThresholds.temperature
+
+    ) {
+
+        sensorAlerts.push(
+
+            'Temperature Threshold Triggered'
+        );
+    }
+
+    if (
+
+        isValidReading(data.motion) &&
+
+        data.motion >= demoThresholds.motion
+
+    ) {
+
+        sensorAlerts.push(
+
+            'Motion Threshold Triggered'
+        );
+    }
+
+    if (sensorAlerts.length > 0) {
+
+        alertBox.textContent =
+
+            sensorAlerts.join(' | ');
+
+        alertBox.style.background = '#fff3cd';
+
+        alertBox.style.color = '#92400e';
+
+    } else {
+
+        alertBox.textContent =
+
+            'No configured thresholds triggered';
+
+        alertBox.style.background = '#e8f5e9';
+
+        alertBox.style.color = '#166534';
+    }
+}
+
+// =============================================
+// UPDATE LIVE TELEMETRY
+// =============================================
+
+function updateLiveTelemetry() {
+
+    const fresh = Boolean(
+
+        client &&
+
+        client.connected &&
+
+        telemetrySubscribed &&
+
+        latestTelemetry &&
+
+        Date.now() - lastTelemetryTime < 45000
+    );
+
+    const data = fresh ? latestTelemetry : {};
+
+    const statusElement =
+        document.getElementById('soldierLiveStatus');
+
+    if (fresh) {
+
+        statusElement.textContent =
+
+            'Soldier Unit Online';
+
+        statusElement.style.color = '#22c55e';
+
+    } else {
+
+        statusElement.textContent =
+
+            !client
+                ? 'MQTT not connected'
+                : !client.connected
+                    ? 'MQTT Reconnecting'
+                    : telemetryDenied
+
+                    ? 'Subscription Denied'
+
+                    : waitingMessage;
+
+        statusElement.style.color = '#f59e0b';
+    }
+
+    // =========================================
+    // HEART RATE
+    // =========================================
+
+    if (isValidReading(data.heartRate)) {
+
+        displaySensor(
+
+            'liveHeartRate',
+
+            Math.round(data.heartRate) + ' BPM',
+
+            'Received estimate - calibration pending',
+
+            '#16a34a'
+        );
+
+    } else {
+
+        displayWaiting('liveHeartRate');
+    }
+
+    // =========================================
+    // TEMPERATURE
+    // =========================================
+
+    if (isValidReading(data.temperature)) {
+
+        displaySensor(
+
+            'liveTemperature',
+
+            data.temperature.toFixed(1) + ' °C',
+
+            'Receiving data',
+
+            '#16a34a'
+        );
+
+    } else {
+
+        displayWaiting('liveTemperature');
+    }
+
+    // =========================================
+    // MOTION
+    // =========================================
+
+    if (isValidReading(data.motion)) {
+
+        displaySensor(
+
+            'liveMotion',
+
+            data.motion.toFixed(2) + ' g',
+
+            'Receiving data',
+
+            '#16a34a'
+        );
+
+    } else {
+
+        displayWaiting('liveMotion');
+    }
+
+    // =========================================
+    // GAS SENSOR
+    // =========================================
+
+    if (isValidReading(data.gas)) {
+
+        displaySensor(
+
+            'liveGas',
+
+            Math.round(data.gas) + ' ADC',
+
+            'Raw reading - calibration pending',
+
+            '#16a34a'
+        );
+
+    } else {
+
+        displayWaiting('liveGas');
+    }
+
+    // =========================================
+    // ALERTS
+    // =========================================
+
+    if (fresh) {
+
+        checkLiveAlerts(data);
+
+    } else {
+
+        const alertBox =
+            document.getElementById('liveSensorAlert');
+
+        alertBox.textContent = waitingMessage;
+
+        alertBox.style.background = '#f3f6f8';
+
+        alertBox.style.color = '#334155';
+    }
+
+    // =========================================
+    // LAST UPDATED TIME
+    // =========================================
+
+    if (lastTelemetryTime) {
+
+        setText(
+
+            'lastSensorUpdate',
+
+            'Last received: ' +
+
+            new Date(lastTelemetryTime).toLocaleString()
+        );
+    }
+}
+
+// =============================================
+// MQTT TELEMETRY SUBSCRIPTION
+// =============================================
+
+function subscribeToTelemetry() {
+
+    telemetrySubscribed = false;
+
+    telemetryDenied = false;
+
+    latestTelemetry = null;
+
+    client.subscribe(
+
+        telemetryTopic,
+
+        { qos: 0 },
+
+        (error, granted) => {
+
+            if (
+
+                error ||
+
+                !granted ||
+
+                !granted.length ||
+
+                granted[0].qos >= 128
+
+            ) {
+
+                telemetryDenied = true;
+
+                updateLiveTelemetry();
+
+                return;
+            }
+
+            telemetrySubscribed = true;
+
+            console.log(
+
+                'Subscribed to:', telemetryTopic
+            );
+
+            updateLiveTelemetry();
+        }
+    );
+}
+
+if (client) {
+
+client.on('connect', subscribeToTelemetry);
+
+if (client.connected) {
+
+    subscribeToTelemetry();
+}
+
+// =============================================
+// RECEIVE SENSOR DATA
+// =============================================
+
+client.on('message', (receivedTopic, payload, packet) => {
+
+    if (
+
+        receivedTopic !== telemetryTopic ||
+
+        packet.retain ||
+
+        !telemetrySubscribed
+
+    ) {
+
+        return;
+    }
+
+    try {
+
+        const data = JSON.parse(payload.toString());
+
+        if (
+
+            !data ||
+
+            data.device !== 'DemoUnit01' ||
+
+            data.test !== true
+
+        ) {
+
+            return;
+        }
+
+        latestTelemetry = data;
+
+        lastTelemetryTime = Date.now();
+
+        console.log('Live Soldier Telemetry:', data);
+
+        updateLiveTelemetry();
+
+    } catch (error) {
+
+        console.warn('Invalid sensor data', error);
+    }
+});
+
+// =============================================
+// MQTT DISCONNECTION
+// =============================================
+
+client.on('close', () => {
+
+    telemetrySubscribed = false;
+
+    latestTelemetry = null;
+
+    updateLiveTelemetry();
+});
+
+}
+
+// =============================================
+// REFRESH TELEMETRY
+// =============================================
+
+updateLiveTelemetry();
+
+setInterval(updateLiveTelemetry, 1000);
+
+    // Check ESP32 heartbeat every second
+
+    setInterval(refresh, 1000);
+
+})();
